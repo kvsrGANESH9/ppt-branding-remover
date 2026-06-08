@@ -1,0 +1,4 @@
+pywin32>=306
+Pillow>=10.2.0
+imagehash>=4.3.1
+python-pptx>=0.6.23
