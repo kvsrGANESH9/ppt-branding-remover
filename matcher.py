@@ -23,6 +23,10 @@ class Matcher:
     POSITION_WEIGHT = 0.15
     SHAPE_WEIGHT = 0.10
     SIZE_WEIGHT = 0.05
+    # A match with no text/image anchor (geometry only) covering more than this
+    # fraction of the slide is almost certainly background, not branding - never
+    # let a bare shape/position/size match delete something this big.
+    MAX_ANCHORLESS_MATCH_AREA = 0.5
 
     @staticmethod
     def normalize_text(text):
@@ -306,15 +310,38 @@ class Matcher:
         if total_weight > 0:
             confidence = confidence / total_weight
 
-        if len(reasons) < 3:
-            confidence *= 0.5
+        has_anchor = 'text' in reasons or 'image' in reasons
 
-        if len(reasons) < 2:
+        text_score_value = next((v for v, _w, r in score_parts if r == 'text'), None)
+        image_score_value = next((v for v, _w, r in score_parts if r == 'image'), None)
+        target_text_len = len(cls.normalize_text(shape_meta.get('text', '')))
+
+        # A near-exact text match or a near-identical image hash is already
+        # highly specific on its own - branding text/logos can legitimately show
+        # up in a different container (placeholder vs plain textbox, a footer
+        # bar on one layout vs a bare textbox on another) than the one they were
+        # trained from, so don't require position/shape corroboration to agree
+        # too. Guard against very short strings (e.g. "OK", page numbers) which
+        # are too generic to trust as a standalone anchor.
+        strong_single_signal = (
+            (text_score_value is not None and text_score_value >= 0.85 and target_text_len >= 4)
+            or (image_score_value is not None and image_score_value >= 0.90)
+        )
+
+        if strong_single_signal:
+            matched = confidence >= threshold
+        elif len(reasons) < 2:
             matched = False
             confidence = 0.0
-        elif 'text' in reasons or 'image' in reasons:
-            matched = confidence >= threshold and len(reasons) >= 3
+        elif has_anchor:
+            # Text/image are highly specific signals on their own; one supporting
+            # signal (position, shape, size) is enough corroboration.
+            matched = confidence >= threshold
         elif 'position' in reasons and ('size' in reasons or 'shape' in reasons):
+            # No text/image anchor at all - generic geometry match only, so
+            # require every available signal to agree before trusting it.
+            if len(reasons) < 3:
+                confidence *= 0.5
             matched = confidence >= threshold and len(reasons) >= 3
         else:
             matched = False
@@ -357,5 +384,11 @@ class Matcher:
                 'match_type': None,
                 'pattern': None,
             }
+
+        if best_result['matched'] and 'text' not in best_result['reasons'] and 'image' not in best_result['reasons']:
+            pos = shape_meta.get('position') or {}
+            rel_area = cls._safe_float(pos.get('rel_width'), 0.0) * cls._safe_float(pos.get('rel_height'), 0.0)
+            if rel_area > cls.MAX_ANCHORLESS_MATCH_AREA:
+                best_result = dict(best_result, matched=False)
 
         return best_result

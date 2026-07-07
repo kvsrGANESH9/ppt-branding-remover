@@ -35,6 +35,11 @@ profile.json
 *_cleaned.pptx
 *.log
 reports/
+.ppt_brand_remover_temp/
+
+# PyInstaller build output
+build/
+dist/
 
 # Temp files from pywin32 / COM
 ~$*.pptx

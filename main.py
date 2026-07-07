@@ -1,11 +1,37 @@
 import os
 import sys
+import io
+import base64
 import json
 import queue
 import threading
+
+
+def _redirect_streams_for_frozen_windowed_app():
+    """
+    A windowed (no-console) PyInstaller build has sys.stdout/stderr set to None,
+    which makes any print() call raise AttributeError and crash the app - and this
+    codebase prints extensively for diagnostics. Redirect to a log file next to the
+    executable instead, so those diagnostics are preserved rather than lost or fatal.
+    """
+    if getattr(sys, "frozen", False) and (sys.stdout is None or sys.stderr is None):
+        log_path = os.path.join(os.path.dirname(sys.executable), "ppt_brand_remover.log")
+        try:
+            log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        except Exception:
+            log_file = open(os.devnull, "w")
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
+
+
+_redirect_streams_for_frozen_windowed_app()
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from PIL import Image, ImageTk
+import imagehash
 
 
 def _require_display():
@@ -55,8 +81,12 @@ class PPTBrandingRemoverApp:
             "text_patterns": [],
             "image_signatures": [],
             "shape_patterns": [],
+            "region_overlays": [],
             "match_threshold": 0.90
         }
+        self.drag_start = None
+        self.drag_rect_id = None
+        self.drag_moved = False
         
         # Loaded preview images cache to avoid garbage collection
         self.slide_images_cache = {} # path -> ImageTk.PhotoImage
@@ -149,9 +179,13 @@ class PPTBrandingRemoverApp:
         )
         thumb_canvas.create_window((0, 0), window=self.thumb_scroll_frame, anchor="nw", width=140)
         thumb_canvas.configure(yscrollcommand=thumb_scrollbar.set)
-        
+
         thumb_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         thumb_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.thumb_canvas = thumb_canvas
+        self.thumb_canvas.bind("<MouseWheel>", self._on_thumb_scroll)
+        self.thumb_scroll_frame.bind("<MouseWheel>", self._on_thumb_scroll)
 
         # Right Panel (Selected Objects List)
         right_panel = tk.Frame(workspace_frame, bg=AppStyle.BG_PANEL, width=320)
@@ -182,11 +216,26 @@ class PPTBrandingRemoverApp:
         # Center Panel (Large slide preview Canvas)
         center_panel = tk.Frame(workspace_frame, bg=AppStyle.BG_DARK)
         center_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
+
+        nav_frame = tk.Frame(center_panel, bg=AppStyle.BG_DARK)
+        nav_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
+
+        self.btn_prev_slide = tk.Button(nav_frame, text="< Previous", font=AppStyle.FONT_NORMAL, bg=AppStyle.BG_HOVER, fg=AppStyle.TEXT_COLOR, activebackground=AppStyle.BG_PANEL, activeforeground=AppStyle.TEXT_COLOR, relief=tk.FLAT, bd=0, padx=10, pady=5, command=self._on_prev_slide)
+        self.btn_prev_slide.pack(side=tk.LEFT)
+
+        self.lbl_slide_nav = tk.Label(nav_frame, text="Slide 0 / 0", font=AppStyle.FONT_NORMAL, fg=AppStyle.TEXT_MUTED, bg=AppStyle.BG_DARK)
+        self.lbl_slide_nav.pack(side=tk.LEFT, padx=12)
+
+        self.btn_next_slide = tk.Button(nav_frame, text="Next >", font=AppStyle.FONT_NORMAL, bg=AppStyle.BG_HOVER, fg=AppStyle.TEXT_COLOR, activebackground=AppStyle.BG_PANEL, activeforeground=AppStyle.TEXT_COLOR, relief=tk.FLAT, bd=0, padx=10, pady=5, command=self._on_next_slide)
+        self.btn_next_slide.pack(side=tk.LEFT)
         
         self.preview_canvas = tk.Canvas(center_panel, bg=AppStyle.BG_PANEL, bd=0, highlightthickness=0)
         self.preview_canvas.pack(fill=tk.BOTH, expand=True)
         self.preview_canvas.bind("<Motion>", self._on_canvas_mouse_move)
-        self.preview_canvas.bind("<Button-1>", self._on_canvas_click)
+        self.preview_canvas.bind("<ButtonPress-1>", self._on_canvas_press)
+        self.preview_canvas.bind("<B1-Motion>", self._on_canvas_drag)
+        self.preview_canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
+        self.preview_canvas.bind("<MouseWheel>", self._on_preview_scroll)
 
         # 3. BOTTOM PANEL (Progress and Logs)
         bottom_panel = tk.Frame(self.root, bg=AppStyle.BG_PANEL, height=180)
@@ -227,8 +276,8 @@ class PPTBrandingRemoverApp:
 
     def _on_load_sample_ppt(self):
         ppt_file = filedialog.askopenfilename(
-            title="Open Sample PowerPoint Presentation",
-            filetypes=[("PowerPoint Presentations", "*.pptx")]
+            title="Open Sample PowerPoint Presentation or PDF",
+            filetypes=[("Presentations", "*.pptx *.pdf"), ("PowerPoint", "*.pptx"), ("PDF", "*.pdf")]
         )
         if not ppt_file:
             return
@@ -387,6 +436,12 @@ class PPTBrandingRemoverApp:
                     self.profile["shape_patterns"].remove(shp)
                     removed = True
                     break
+        elif item_type == "Region":
+            for region in self.profile.get("region_overlays", []):
+                if region.get("name") == item_val:
+                    self.profile["region_overlays"].remove(region)
+                    removed = True
+                    break
                     
         if removed:
             self._write_log(f"Removed '{item_val}' from training profile.")
@@ -411,7 +466,7 @@ class PPTBrandingRemoverApp:
                 with open(profile_path, "r", encoding="utf-8") as f:
                     self.profile = json.load(f)
                 # Validate keys
-                for key in ["text_patterns", "image_signatures", "shape_patterns"]:
+                for key in ["text_patterns", "image_signatures", "shape_patterns", "region_overlays"]:
                     if key not in self.profile:
                         self.profile[key] = []
                 self._update_profile_tree()
@@ -443,6 +498,10 @@ class PPTBrandingRemoverApp:
             shape_type = shp.get('shape_type', 'Shape')
             self.tree_profile.insert("", tk.END, values=("Shape", f"Type {shape_type}"))
 
+        for region in self.profile.get("region_overlays", []):
+            name = region.get("name", "Selected Region")
+            self.tree_profile.insert("", tk.END, values=("Region", name))
+
     # --- Bulk Processing Folder Command Handlers ---
 
     def _on_process_folder(self):
@@ -460,7 +519,8 @@ class PPTBrandingRemoverApp:
         total_items = (
             len(self.profile["text_patterns"]) +
             len(self.profile["image_signatures"]) +
-            len(self.profile["shape_patterns"])
+            len(self.profile["shape_patterns"]) +
+            len(self.profile.get("region_overlays", []))
         )
         if total_items == 0:
             confirm = messagebox.askyesno(
@@ -594,13 +654,18 @@ class PPTBrandingRemoverApp:
                     command=lambda s_idx=slide_idx: self._on_select_slide(s_idx)
                 )
                 thumb_btn.pack(pady=5, padx=5)
-                
+                thumb_btn.bind("<MouseWheel>", self._on_thumb_scroll)
+
                 lbl = tk.Label(self.thumb_scroll_frame, text=f"Slide {slide_idx}", font=AppStyle.FONT_MUTED, fg=AppStyle.TEXT_MUTED, bg=AppStyle.BG_PANEL)
                 lbl.pack(pady=(0, 5))
+                lbl.bind("<MouseWheel>", self._on_thumb_scroll)
             except Exception as e:
                 print(f"Error creating thumbnail for slide {slide_idx}: {e}")
 
     def _on_select_slide(self, index):
+        if not self.slides_data:
+            return
+        index = max(1, min(index, len(self.slides_data)))
         self.selected_slide_index = index
         self._write_log(f"Selected Slide {index}")
         
@@ -616,6 +681,40 @@ class PPTBrandingRemoverApp:
                     child.config(bd=1, relief=tk.FLAT, bg=AppStyle.BG_PANEL)
 
         self._redraw_slide_canvas()
+        self._update_slide_nav()
+
+    def _on_prev_slide(self):
+        if self.selected_slide_index is None:
+            return
+        self._on_select_slide(self.selected_slide_index - 1)
+
+    def _on_next_slide(self):
+        if self.selected_slide_index is None:
+            return
+        self._on_select_slide(self.selected_slide_index + 1)
+
+    def _on_preview_scroll(self, event):
+        """Scroll the mouse wheel over the slide preview to move between slides."""
+        if self.selected_slide_index is None:
+            return
+        if event.delta > 0:
+            self._on_prev_slide()
+        elif event.delta < 0:
+            self._on_next_slide()
+
+    def _on_thumb_scroll(self, event):
+        """Scroll the mouse wheel over the thumbnail list to scroll through it."""
+        self.thumb_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _update_slide_nav(self):
+        total = len(self.slides_data)
+        current = self.selected_slide_index or 0
+        if hasattr(self, "lbl_slide_nav"):
+            self.lbl_slide_nav.config(text=f"Slide {current} / {total}")
+        if hasattr(self, "btn_prev_slide"):
+            self.btn_prev_slide.config(state=tk.NORMAL if current > 1 else tk.DISABLED)
+        if hasattr(self, "btn_next_slide"):
+            self.btn_next_slide.config(state=tk.NORMAL if current and current < total else tk.DISABLED)
 
     # --- Large Slide Canvas Drawing & Interactions ---
 
@@ -677,6 +776,7 @@ class PPTBrandingRemoverApp:
         shapes = slide_meta['shapes']
         
         self.preview_canvas.delete("shape_rect")
+        self.preview_canvas.delete("region_rect")
         
         for shape in shapes:
             # Draw shapes bounding boxes scaled to canvas
@@ -709,6 +809,20 @@ class PPTBrandingRemoverApp:
                 width=border_width,
                 dash=dash_pattern,
                 tags="shape_rect"
+            )
+
+        slide_w = slide_meta['slide_w_points']
+        slide_h = slide_meta['slide_h_points']
+        for region in self.profile.get("region_overlays", []):
+            x1 = self.offset_x + region.get('rel_left', 0) * slide_w * self.scale_x
+            y1 = self.offset_y + region.get('rel_top', 0) * slide_h * self.scale_y
+            x2 = x1 + region.get('rel_width', 0) * slide_w * self.scale_x
+            y2 = y1 + region.get('rel_height', 0) * slide_h * self.scale_y
+            self.preview_canvas.create_rectangle(
+                x1, y1, x2, y2,
+                outline=AppStyle.SUCCESS,
+                width=3,
+                tags="region_rect"
             )
 
     def _is_shape_selected(self, shape_meta):
@@ -749,6 +863,121 @@ class PPTBrandingRemoverApp:
         if hovered != self.hovered_shape:
             self.hovered_shape = hovered
             self._draw_shape_highlights()
+
+    def _is_event_inside_preview(self, event):
+        if not hasattr(self, 'offset_x') or not hasattr(self, 'preview_w'):
+            return False
+        return (
+            self.offset_x <= event.x <= self.offset_x + self.preview_w and
+            self.offset_y <= event.y <= self.offset_y + self.preview_h
+        )
+
+    def _canvas_to_slide_points(self, x, y):
+        rel_x = min(max(x - self.offset_x, 0), self.preview_w)
+        rel_y = min(max(y - self.offset_y, 0), self.preview_h)
+        pt_x = rel_x / self.scale_x if self.scale_x else 0
+        pt_y = rel_y / self.scale_y if self.scale_y else 0
+        return pt_x, pt_y
+
+    def _on_canvas_press(self, event):
+        self.drag_start = None
+        self.drag_moved = False
+        if self.selected_slide_index is None or not self._is_event_inside_preview(event):
+            return
+        self.drag_start = (event.x, event.y)
+        self.preview_canvas.delete("drag_rect")
+
+    def _on_canvas_drag(self, event):
+        if not self.drag_start:
+            return
+        sx, sy = self.drag_start
+        if abs(event.x - sx) > 4 or abs(event.y - sy) > 4:
+            self.drag_moved = True
+        self.preview_canvas.delete("drag_rect")
+        self.drag_rect_id = self.preview_canvas.create_rectangle(
+            sx, sy, event.x, event.y,
+            outline=AppStyle.DANGER,
+            width=2,
+            dash=(3, 2),
+            tags="drag_rect"
+        )
+
+    def _on_canvas_release(self, event):
+        if self.selected_slide_index is None:
+            return
+
+        if self.drag_start and self.drag_moved:
+            sx, sy = self.drag_start
+            self.preview_canvas.delete("drag_rect")
+            self._add_region_to_profile(sx, sy, event.x, event.y)
+        else:
+            self._on_canvas_click(event)
+
+        self.drag_start = None
+        self.drag_moved = False
+        self.drag_rect_id = None
+
+    def _add_region_to_profile(self, x1, y1, x2, y2):
+        if self.selected_slide_index is None:
+            return
+
+        slide_meta = self.slides_data[self.selected_slide_index - 1]
+        slide_w = slide_meta['slide_w_points']
+        slide_h = slide_meta['slide_h_points']
+
+        left_canvas = min(max(min(x1, x2), self.offset_x), self.offset_x + self.preview_w)
+        top_canvas = min(max(min(y1, y2), self.offset_y), self.offset_y + self.preview_h)
+        right_canvas = min(max(max(x1, x2), self.offset_x), self.offset_x + self.preview_w)
+        bottom_canvas = min(max(max(y1, y2), self.offset_y), self.offset_y + self.preview_h)
+
+        if right_canvas - left_canvas < 8 or bottom_canvas - top_canvas < 8:
+            self._write_log("Selected region is too small; drag a larger box around the logo or footer text.")
+            return
+
+        left_pt, top_pt = self._canvas_to_slide_points(left_canvas, top_canvas)
+        right_pt, bottom_pt = self._canvas_to_slide_points(right_canvas, bottom_canvas)
+        width_pt = max(0, right_pt - left_pt)
+        height_pt = max(0, bottom_pt - top_pt)
+
+        crop_hash = None
+        crop_b64 = None
+        try:
+            img_path = slide_meta['image_path']
+            with Image.open(img_path) as img:
+                ratio_x = img.width / self.preview_w if self.preview_w else 1
+                ratio_y = img.height / self.preview_h if self.preview_h else 1
+                crop_box = (
+                    int((left_canvas - self.offset_x) * ratio_x),
+                    int((top_canvas - self.offset_y) * ratio_y),
+                    int((right_canvas - self.offset_x) * ratio_x),
+                    int((bottom_canvas - self.offset_y) * ratio_y),
+                )
+                crop = img.crop(crop_box)
+                crop_hash = str(imagehash.phash(crop))
+                # Save the actual pixels too (not just the hash) so processing can
+                # search a whole slide for this logo/watermark wherever it appears,
+                # instead of only ever re-checking the one trained position.
+                buf = io.BytesIO()
+                crop.convert("RGB").save(buf, format="PNG")
+                crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            pass
+
+        region_index = len(self.profile.get("region_overlays", [])) + 1
+        region = {
+            "name": f"Region {region_index}",
+            "rel_left": left_pt / slide_w if slide_w else 0,
+            "rel_top": top_pt / slide_h if slide_h else 0,
+            "rel_width": width_pt / slide_w if slide_w else 0,
+            "rel_height": height_pt / slide_h if slide_h else 0,
+            "hash": crop_hash,
+            "template_image_b64": crop_b64,
+            "fill_color": "FFFFFF",
+        }
+        self.profile.setdefault("region_overlays", []).append(region)
+        self._write_log(f"Added removal region: {region['name']}")
+        self._update_profile_tree()
+        self._draw_shape_highlights()
 
     def _on_canvas_click(self, event):
         if self.selected_slide_index is None or not self.hovered_shape:
