@@ -7,6 +7,14 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from PIL import Image, ImageTk
 
+
+def _require_display():
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    if sys.platform.startswith("win"):
+        return True
+    return False
+
 from ppt_processor import PPTProcessor
 from matcher import Matcher
 
@@ -46,7 +54,8 @@ class PPTBrandingRemoverApp:
         self.profile = {
             "text_patterns": [],
             "image_signatures": [],
-            "shape_patterns": []
+            "shape_patterns": [],
+            "match_threshold": 0.90
         }
         
         # Loaded preview images cache to avoid garbage collection
@@ -417,13 +426,17 @@ class PPTBrandingRemoverApp:
             
         # Add text rules
         for pat in self.profile.get("text_patterns", []):
-            txt = pat if isinstance(pat, str) else pat.get('text', '')
-            self.tree_profile.insert("", tk.END, values=("Text", txt))
+            txt = pat if isinstance(pat, str) else pat.get('text', '') or pat.get('normalized_text', '')
+            if txt:
+                self.tree_profile.insert("", tk.END, values=("Text", txt))
             
         # Add image signatures
         for sig in self.profile.get("image_signatures", []):
             im_hash = sig.get('hash', '') if isinstance(sig, dict) else sig
-            self.tree_profile.insert("", tk.END, values=("Image", im_hash))
+            if im_hash:
+                self.tree_profile.insert("", tk.END, values=("Image", im_hash))
+            elif isinstance(sig, dict) and sig.get('image_features'):
+                self.tree_profile.insert("", tk.END, values=("Image", sig.get('name', 'Image Profile')))
             
         # Add shapes
         for shp in self.profile.get("shape_patterns", []):
@@ -699,32 +712,8 @@ class PPTBrandingRemoverApp:
             )
 
     def _is_shape_selected(self, shape_meta):
-        # Check if this shape matches any stored training profile items
-        # 1. Text Check
-        if shape_meta.get('has_text') and shape_meta.get('text'):
-            txt = shape_meta['text'].strip()
-            for pat in self.profile.get("text_patterns", []):
-                pat_text = pat if isinstance(pat, str) else pat.get('text', '')
-                if pat_text.lower().strip() == txt.lower().strip():
-                    return True
-                    
-        # 2. Image Check
-        if shape_meta.get('is_image') and shape_meta.get('image_hash'):
-            im_hash = shape_meta['image_hash']
-            for sig in self.profile.get("image_signatures", []):
-                pat_hash = sig.get('hash', '') if isinstance(sig, dict) else sig
-                if pat_hash == im_hash:
-                    return True
-                    
-        # 3. Shape Check
-        for shp in self.profile.get("shape_patterns", []):
-            if (shp.get('shape_type') == shape_meta.get('shape_type') and
-                shp.get('auto_shape_type') == shape_meta.get('auto_shape_type') and
-                abs(shp.get('width', 0) - shape_meta.get('width', 0)) < 1.0 and
-                abs(shp.get('height', 0) - shape_meta.get('height', 0)) < 1.0):
-                return True
-                
-        return False
+        result = Matcher.matches_profile_item(shape_meta, self.profile)
+        return bool(result and result.get('matched'))
 
     def _on_canvas_mouse_move(self, event):
         if self.selected_slide_index is None or not hasattr(self, 'offset_x'):
@@ -766,7 +755,12 @@ class PPTBrandingRemoverApp:
             return
             
         shape = self.hovered_shape
-        self._write_log(f"Clicked shape: {shape['name']} (Type: {shape['shape_type']}, IsImage: {shape['is_image']}, HasText: {shape['has_text']})")
+        match_result = Matcher.matches_profile_item(shape, self.profile)
+        self._write_log(
+            f"Clicked shape: {shape['name']} (Type: {shape['shape_type']}, IsImage: {shape['is_image']}, HasText: {shape['has_text']})"
+        )
+        if match_result and match_result.get('matched'):
+            self._write_log(f"Existing confidence: {match_result.get('confidence', 0):.2%} | reasons: {', '.join(match_result.get('reasons', []))}")
         
         is_sel = self._is_shape_selected(shape)
         
@@ -784,49 +778,124 @@ class PPTBrandingRemoverApp:
         # 1. Text Objects
         if shape_meta.get('has_text') and shape_meta.get('text'):
             txt = shape_meta['text'].strip()
-            # Check for duplicates
-            exists = any(
-                (pat if isinstance(pat, str) else pat.get('text', '')).lower() == txt.lower() 
-                for pat in self.profile["text_patterns"]
-            )
-            if not exists:
-                self.profile["text_patterns"].append({
+            normalized = txt.lower().replace('\n', ' ').replace('\r', ' ')
+            normalized = ' '.join(normalized.split())
+            target_entry = None
+            for pat in self.profile["text_patterns"]:
+                if isinstance(pat, dict):
+                    pat_text = pat.get('text', '') or pat.get('normalized_text', '')
+                    if pat_text.lower() == normalized:
+                        target_entry = pat
+                        break
+            if target_entry is None:
+                target_entry = {
                     "text": txt,
+                    "normalized_text": normalized,
                     "font_size": shape_meta.get('font_size'),
                     "shape_type": shape_meta.get('shape_type'),
                     "left": shape_meta.get('left'),
                     "top": shape_meta.get('top'),
                     "width": shape_meta.get('width'),
                     "height": shape_meta.get('height'),
-                    "position": shape_meta.get('position')
-                })
-                self._write_log(f"Added Text pattern: '{txt}'")
+                    "position": shape_meta.get('position'),
+                    "examples": []
+                }
+                self.profile["text_patterns"].append(target_entry)
+            target_entry.setdefault('examples', []).append({
+                "text": txt,
+                "normalized_text": normalized,
+                "font_size": shape_meta.get('font_size'),
+                "shape_type": shape_meta.get('shape_type'),
+                "left": shape_meta.get('left'),
+                "top": shape_meta.get('top'),
+                "width": shape_meta.get('width'),
+                "height": shape_meta.get('height'),
+                "position": shape_meta.get('position')
+            })
+            self._write_log(f"Added Text pattern: '{txt}'")
                 
         # 2. Image Objects
         elif shape_meta.get('is_image'):
             im_hash = shape_meta.get('image_hash')
             if im_hash:
-                exists = any(
-                    (sig.get('hash', '') if isinstance(sig, dict) else sig) == im_hash
-                    for sig in self.profile["image_signatures"]
-                )
-                if not exists:
-                    self.profile["image_signatures"].append({
+                target_entry = None
+                for sig in self.profile["image_signatures"]:
+                    if isinstance(sig, dict) and (sig.get('hash', '') == im_hash or sig.get('name') == 'Branding Image'):
+                        target_entry = sig
+                        break
+                if target_entry is None:
+                    image_features = {
+                        'pHash': shape_meta.get('image_hash'),
+                        'dHash': shape_meta.get('d_hash'),
+                        'aHash': shape_meta.get('a_hash'),
+                        'width': shape_meta.get('width'),
+                        'height': shape_meta.get('height'),
+                        'aspect_ratio': shape_meta.get('width', 1) / shape_meta.get('height', 1) if shape_meta.get('height') else 1.0,
+                        'position': shape_meta.get('position'),
+                        'shape_type': shape_meta.get('shape_type'),
+                        'auto_shape_type': shape_meta.get('auto_shape_type')
+                    }
+                    target_entry = {
+                        "name": "Branding Image",
                         "hash": im_hash,
+                        "image_features": image_features,
                         "width": shape_meta.get('width'),
                         "height": shape_meta.get('height'),
                         "left": shape_meta.get('left'),
                         "top": shape_meta.get('top'),
                         "aspect_ratio": shape_meta.get('width', 1) / shape_meta.get('height', 1) if shape_meta.get('height') else 1.0,
-                        "position": shape_meta.get('position')
-                    })
-                    self._write_log(f"Added Image Signature (pHash): {im_hash}")
+                        "position": shape_meta.get('position'),
+                        "shape_type": shape_meta.get('shape_type'),
+                        "auto_shape_type": shape_meta.get('auto_shape_type'),
+                        "examples": []
+                    }
+                    self.profile["image_signatures"].append(target_entry)
+                target_entry.setdefault('examples', []).append({
+                    "hash": im_hash,
+                    "image_features": {
+                        'pHash': shape_meta.get('image_hash'),
+                        'dHash': shape_meta.get('d_hash'),
+                        'aHash': shape_meta.get('a_hash'),
+                        'width': shape_meta.get('width'),
+                        'height': shape_meta.get('height'),
+                        'aspect_ratio': shape_meta.get('width', 1) / shape_meta.get('height', 1) if shape_meta.get('height') else 1.0,
+                        'position': shape_meta.get('position'),
+                        'shape_type': shape_meta.get('shape_type'),
+                        'auto_shape_type': shape_meta.get('auto_shape_type')
+                    },
+                    "width": shape_meta.get('width'),
+                    "height": shape_meta.get('height'),
+                    "left": shape_meta.get('left'),
+                    "top": shape_meta.get('top'),
+                    "aspect_ratio": shape_meta.get('width', 1) / shape_meta.get('height', 1) if shape_meta.get('height') else 1.0,
+                    "position": shape_meta.get('position'),
+                    "shape_type": shape_meta.get('shape_type'),
+                    "auto_shape_type": shape_meta.get('auto_shape_type')
+                })
+                self._write_log(f"Added Image Signature (pHash): {im_hash}")
             else:
                 self._write_log("Could not compute image hash for this shape.")
                 
         # 3. Shapes
         else:
-            self.profile["shape_patterns"].append({
+            target_entry = None
+            for shp in self.profile["shape_patterns"]:
+                if isinstance(shp, dict) and shp.get('shape_type') == shape_meta.get('shape_type') and shp.get('auto_shape_type') == shape_meta.get('auto_shape_type'):
+                    target_entry = shp
+                    break
+            if target_entry is None:
+                target_entry = {
+                    "shape_type": shape_meta.get('shape_type'),
+                    "auto_shape_type": shape_meta.get('auto_shape_type'),
+                    "left": shape_meta.get('left'),
+                    "top": shape_meta.get('top'),
+                    "width": shape_meta.get('width'),
+                    "height": shape_meta.get('height'),
+                    "position": shape_meta.get('position'),
+                    "examples": []
+                }
+                self.profile["shape_patterns"].append(target_entry)
+            target_entry.setdefault('examples', []).append({
                 "shape_type": shape_meta.get('shape_type'),
                 "auto_shape_type": shape_meta.get('auto_shape_type'),
                 "left": shape_meta.get('left'),
@@ -870,9 +939,18 @@ class PPTBrandingRemoverApp:
                     break
 
 def main():
-    root = tk.Tk()
+    if not _require_display():
+        print("This app requires a graphical desktop environment. Start it from a machine with a display server or on Windows with PowerPoint installed.")
+        return 1
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print(f"Unable to start the GUI: {exc}")
+        return 1
+
     app = PPTBrandingRemoverApp(root)
-    
+
     # Run loop
     try:
         root.mainloop()
@@ -884,5 +962,7 @@ def main():
         except Exception:
             pass
 
+    return 0
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

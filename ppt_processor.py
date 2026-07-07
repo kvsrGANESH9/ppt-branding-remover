@@ -2,12 +2,25 @@ import os
 import tempfile
 import time
 import io
-import win32com.client
-import pythoncom
 from PIL import Image
 import imagehash
-import pptx
 from matcher import Matcher
+
+try:
+    import pptx  # type: ignore
+    PPTX_AVAILABLE = True
+except Exception:  # pragma: no cover - optional dependency
+    pptx = None
+    PPTX_AVAILABLE = False
+
+try:
+    import win32com.client  # type: ignore
+    import pythoncom  # type: ignore
+    COM_AVAILABLE = True
+except Exception:  # pragma: no cover - Windows-only dependency
+    win32com = None
+    pythoncom = None
+    COM_AVAILABLE = False
 
 def safe_com_call(func, retries=5, delay=0.1):
     """Executes a COM operation, retrying on 'Call was rejected by callee' errors."""
@@ -28,9 +41,12 @@ class PPTProcessor:
     def __init__(self):
         self.ppt_app = None
         self._temp_dir = tempfile.mkdtemp(prefix="ppt_brand_remover_")
+        self.com_available = COM_AVAILABLE
 
     def _init_com(self):
         """Initializes COM for the current thread and starts PowerPoint in read-only visual mode."""
+        if not self.com_available or pythoncom is None or win32com is None:
+            raise RuntimeError("PowerPoint COM automation is only available on Windows with pywin32 installed.")
         pythoncom.CoInitialize()
         try:
             self.ppt_app = win32com.client.GetActiveObject("PowerPoint.Application")
@@ -52,7 +68,8 @@ class PPTProcessor:
             except Exception:
                 pass
             self.ppt_app = None
-        pythoncom.CoUninitialize()
+        if pythoncom is not None:
+            pythoncom.CoUninitialize()
 
     def _create_temp_copy(self, orig_path):
         """Creates a temporary local copy of a PPTX file to bypass cloud locks or Protected View."""
@@ -460,12 +477,19 @@ class PPTProcessor:
 
             is_image = False
             image_hash = None
+            image_features = None
+            image_bytes = None
             try:
                 if shape.shape_type == 13: # Picture
                     is_image = True
                     image_bytes = shape.image.blob
                     with Image.open(io.BytesIO(image_bytes)) as img:
                         image_hash = str(imagehash.phash(img))
+                        image_features = {
+                            'pHash': str(imagehash.phash(img)),
+                            'dHash': str(imagehash.dhash(img)),
+                            'aHash': str(imagehash.ahash(img)),
+                        }
             except Exception:
                 pass
 
@@ -495,6 +519,10 @@ class PPTProcessor:
                 'font_size': font_size,
                 'is_image': is_image,
                 'image_hash': image_hash,
+                'image_features': image_features,
+                'image_bytes': image_bytes,
+                'd_hash': image_features.get('dHash') if image_features else None,
+                'a_hash': image_features.get('aHash') if image_features else None,
                 'source': source
             }
         except Exception as e:
@@ -536,22 +564,26 @@ class PPTProcessor:
                     continue
 
                 # Check match
-                match = Matcher.matches_profile_item(meta, profile)
-                if match:
-                    match_type, pattern_matched = match
-                    print(f"Deleting matching shape: {shape.name} (Type: {shape.shape_type}, Matched by: {match_type} - {pattern_matched})")
-                    
+                match_result = Matcher.matches_profile_item(meta, profile)
+                if match_result and match_result.get('matched'):
+                    match_type = match_result.get('match_type')
+                    print(
+                        f"Deleting matching shape: {shape.name} "
+                        f"(Type: {shape.shape_type}, Confidence: {match_result.get('confidence', 0):.2f}, "
+                        f"Reasons: {','.join(match_result.get('reasons', []))})"
+                    )
+
                     try:
                         # Deleting shape directly from the XML document
                         shape.element.getparent().remove(shape.element)
                     except Exception as xml_err:
                         print(f"Failed to delete shape element {shape.name}: {xml_err}")
-                        
+
                     if match_type == 'text':
                         removed_txt += 1
-                    elif match_type == 'image' or match_type == 'position':
+                    elif match_type == 'image':
                         removed_img += 1
-                    elif match_type == 'shape':
+                    else:
                         removed_shp += 1
             except Exception as e:
                 print(f"Error cleaning pptx shape {i}: {e}")

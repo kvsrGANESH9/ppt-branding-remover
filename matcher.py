@@ -1,162 +1,361 @@
+import io
+import math
+import re
+from difflib import SequenceMatcher
+
 import imagehash
 
+try:
+    import cv2  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    cv2 = None
+
+try:
+    import numpy as np  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    np = None
+
+
 class Matcher:
-    @staticmethod
-    def match_text(target_text, pattern_text):
-        """
-        Returns True if pattern_text is a substring of target_text (case-insensitive).
-        """
-        if not target_text or not pattern_text:
-            return False
-        return pattern_text.lower().strip() in target_text.lower().strip()
+    MATCH_THRESHOLD = 0.90
+    IMAGE_WEIGHT = 0.40
+    TEXT_WEIGHT = 0.30
+    POSITION_WEIGHT = 0.15
+    SHAPE_WEIGHT = 0.10
+    SIZE_WEIGHT = 0.05
 
     @staticmethod
-    def match_image(target_hash_str, pattern_hash_str, threshold=0.90):
-        """
-        Compares two perceptual hashes. Returns True if similarity is >= threshold.
-        """
-        if not target_hash_str or not pattern_hash_str:
-            return False
+    def normalize_text(text):
+        if not text:
+            return ""
+        return re.sub(r"\s+", " ", str(text)).strip().lower()
+
+    @staticmethod
+    def _clamp(value):
+        return max(0.0, min(1.0, value))
+
+    @staticmethod
+    def _safe_float(value, default=0.0):
         try:
-            hash1 = imagehash.hex_to_hash(target_hash_str)
-            hash2 = imagehash.hex_to_hash(pattern_hash_str)
-            # Similarity score based on Hamming distance
-            # imagehash hex size is typically 8x8 which results in 64 bits.
-            hash_length = len(hash1.hash.flatten())
-            if hash_length == 0:
-                return False
-            diff = hash1 - hash2
-            similarity = 1.0 - (diff / hash_length)
-            return similarity >= threshold
+            return float(value)
         except Exception:
-            return False
-
-    @staticmethod
-    def match_position(target_pos, pattern_pos, tolerance=0.05):
-        """
-        Matches shape positions based on relative coordinates.
-        Supports both absolute relative position and corner-aligned relative position.
-        
-        target_pos and pattern_pos are dicts containing:
-        - rel_left, rel_top, rel_width, rel_height, rel_dist_right, rel_dist_bottom
-        """
-        try:
-            # Check absolute relative position alignment
-            abs_match = (
-                abs(target_pos.get('rel_left', 0) - pattern_pos.get('rel_left', 0)) <= tolerance and
-                abs(target_pos.get('rel_top', 0) - pattern_pos.get('rel_top', 0)) <= tolerance and
-                abs(target_pos.get('rel_width', 0) - pattern_pos.get('rel_width', 0)) <= tolerance and
-                abs(target_pos.get('rel_height', 0) - pattern_pos.get('rel_height', 0)) <= tolerance
-            )
-            if abs_match:
-                return True
-                
-            # Check bottom-right corner alignment (keeps relative distance from right and bottom edges)
-            corner_match = (
-                abs(target_pos.get('rel_dist_right', 0) - pattern_pos.get('rel_dist_right', 0)) <= tolerance and
-                abs(target_pos.get('rel_dist_bottom', 0) - pattern_pos.get('rel_dist_bottom', 0)) <= tolerance and
-                abs(target_pos.get('rel_width', 0) - pattern_pos.get('rel_width', 0)) <= tolerance and
-                abs(target_pos.get('rel_height', 0) - pattern_pos.get('rel_height', 0)) <= tolerance
-            )
-            return corner_match
-        except Exception:
-            return False
-
-    @staticmethod
-    def match_shape(target_shape, pattern_shape, size_tolerance=0.10, rel_tolerance=0.05):
-        """
-        Matches two shapes based on shape type and relative/absolute size.
-        
-        target_shape and pattern_shape are dicts containing:
-        - shape_type (int)
-        - auto_shape_type (int, optional)
-        - width, height (float)
-        - rel_width, rel_height (float)
-        """
-        try:
-            if target_shape.get('shape_type') != pattern_shape.get('shape_type'):
-                return False
-                
-            # For AutoShapes, check specific shape type
-            if target_shape.get('shape_type') == 1: # msoAutoShape
-                if target_shape.get('auto_shape_type') != pattern_shape.get('auto_shape_type'):
-                    return False
-            
-            # Check absolute size within tolerance
-            w_diff = abs(target_shape.get('width', 0) - pattern_shape.get('width', 0))
-            h_diff = abs(target_shape.get('height', 0) - pattern_shape.get('height', 0))
-            
-            w_pat = pattern_shape.get('width', 1.0)
-            h_pat = pattern_shape.get('height', 1.0)
-            
-            abs_size_match = (w_diff / w_pat <= size_tolerance) and (h_diff / h_pat <= size_tolerance)
-            if abs_size_match:
-                return True
-
-            # Fallback to relative size (e.g. if the slide resolution changed)
-            rel_w_diff = abs(target_shape.get('rel_width', 0) - pattern_shape.get('rel_width', 0))
-            rel_h_diff = abs(target_shape.get('rel_height', 0) - pattern_shape.get('rel_height', 0))
-            
-            rel_size_match = (rel_w_diff <= rel_tolerance) and (rel_h_diff <= rel_tolerance)
-            return rel_size_match
-        except Exception:
-            return False
+            return default
 
     @classmethod
-    def matches_profile_item(cls, shape_meta, profile):
-        """
-        Evaluates a shape metadata against the entire profile patterns list.
-        Returns True if it matches any pattern under text, image, shape, or position rules.
-        """
-        # 1. Text Match
-        if shape_meta.get('has_text') and shape_meta.get('text'):
-            target_text = shape_meta['text']
-            for text_pattern in profile.get('text_patterns', []):
-                # pattern can be a string or a dict
-                pat_text = text_pattern if isinstance(text_pattern, str) else text_pattern.get('text')
-                if cls.match_text(target_text, pat_text):
-                    return 'text', pat_text
+    def _hash_similarity(cls, target_hash, pattern_hash):
+        if not target_hash or not pattern_hash:
+            return 0.0
+        try:
+            if isinstance(target_hash, dict):
+                target_hash = target_hash.get('pHash') or target_hash.get('phash') or target_hash.get('hash')
+            if isinstance(pattern_hash, dict):
+                pattern_hash = pattern_hash.get('pHash') or pattern_hash.get('phash') or pattern_hash.get('hash')
 
-        # 2. Image Match
-        if shape_meta.get('is_image') and shape_meta.get('image_hash'):
-            target_hash = shape_meta['image_hash']
-            for img_sig in profile.get('image_signatures', []):
-                pat_hash = img_sig.get('hash') if isinstance(img_sig, dict) else img_sig
-                if cls.match_image(target_hash, pat_hash):
-                    return 'image', pat_hash
+            target_hash = str(target_hash)
+            pattern_hash = str(pattern_hash)
+            if not target_hash or not pattern_hash:
+                return 0.0
 
-        # 3. Position Match
-        # Position match can apply to any selected object (shape, text, or image)
-        # Check against position patterns of selected objects in the profile
-        # Text patterns, image signatures, and shape patterns might have position metadata
-        # We check all rules that contain positions
+            hash1 = imagehash.hex_to_hash(target_hash)
+            hash2 = imagehash.hex_to_hash(pattern_hash)
+            hash_length = len(hash1.hash.flatten())
+            if hash_length == 0:
+                return 0.0
+            diff = hash1 - hash2
+            return cls._clamp(1.0 - (diff / hash_length))
+        except Exception:
+            return 0.0
+
+    @classmethod
+    def match_text(cls, target_text, pattern_text):
+        if not target_text or not pattern_text:
+            return 0.0
+        target_norm = cls.normalize_text(target_text)
+        pattern_norm = cls.normalize_text(pattern_text)
+        if not target_norm or not pattern_norm:
+            return 0.0
+        if target_norm == pattern_norm:
+            return 1.0
+        if pattern_norm in target_norm or target_norm in pattern_norm:
+            return 0.9
+        return cls._clamp(SequenceMatcher(None, target_norm, pattern_norm).ratio())
+
+    @classmethod
+    def match_image(cls, target_image, pattern_image):
+        if isinstance(target_image, dict):
+            target_features = target_image.get('image_features') or target_image
+        else:
+            target_features = {'pHash': target_image}
+
+        if isinstance(pattern_image, dict):
+            pattern_features = pattern_image.get('image_features') or pattern_image
+        else:
+            pattern_features = {'pHash': pattern_image}
+
+        image_scores = []
+        for field in ('pHash', 'dHash', 'aHash'):
+            score = cls._hash_similarity(target_features.get(field), pattern_features.get(field))
+            if score > 0.0:
+                image_scores.append(score)
+
+        if not image_scores:
+            image_scores = [cls._hash_similarity(target_features.get('hash'), pattern_features.get('hash'))]
+
+        if not image_scores:
+            return 0.0
+
+        avg_score = sum(image_scores) / len(image_scores)
+
+        if cv2 and np and target_features.get('image_bytes') and pattern_features.get('image_bytes'):
+            try:
+                from PIL import Image as PilImage
+
+                target_array = np.array(PilImage.open(io.BytesIO(target_features['image_bytes'])).convert('RGB'))
+                pattern_array = np.array(PilImage.open(io.BytesIO(pattern_features['image_bytes'])).convert('RGB'))
+                target_gray = cv2.cvtColor(target_array, cv2.COLOR_RGB2GRAY)
+                pattern_gray = cv2.cvtColor(pattern_array, cv2.COLOR_RGB2GRAY)
+                orb = cv2.ORB_create()
+                kp1, des1 = orb.detectAndCompute(target_gray, None)
+                kp2, des2 = orb.detectAndCompute(pattern_gray, None)
+                if des1 is not None and des2 is not None and len(kp1) > 0 and len(kp2) > 0:
+                    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+                    matches = bf.knnMatch(des1, des2, k=2)
+                    good_matches = []
+                    for m, n in matches:
+                        if m.distance < 0.75 * n.distance:
+                            good_matches.append(m)
+                    if good_matches:
+                        orb_score = min(1.0, len(good_matches) / max(5, min(len(kp1), len(kp2))))
+                        avg_score = cls._clamp((avg_score + orb_score) / 2.0)
+            except Exception:
+                pass
+
+        return cls._clamp(avg_score)
+
+    @classmethod
+    def match_position(cls, target_pos, pattern_pos):
+        if not target_pos or not pattern_pos:
+            return 0.0
+
+        scores = []
+        for key in ('rel_left', 'rel_top', 'rel_width', 'rel_height', 'rel_dist_right', 'rel_dist_bottom'):
+            target_val = cls._safe_float(target_pos.get(key), 0.0)
+            pattern_val = cls._safe_float(pattern_pos.get(key), 0.0)
+            delta = abs(target_val - pattern_val)
+            if key in ('rel_width', 'rel_height'):
+                tolerance = 0.08
+            else:
+                tolerance = 0.06
+            scores.append(cls._clamp(1.0 - (delta / max(tolerance, 1e-6))))
+
+        return cls._clamp(sum(scores) / len(scores))
+
+    @classmethod
+    def match_size(cls, target_shape, pattern_shape):
+        target_w = cls._safe_float(target_shape.get('width'), 0.0)
+        target_h = cls._safe_float(target_shape.get('height'), 0.0)
+        pattern_w = cls._safe_float(pattern_shape.get('width'), 0.0)
+        pattern_h = cls._safe_float(pattern_shape.get('height'), 0.0)
+
+        if target_w <= 0 or target_h <= 0 or pattern_w <= 0 or pattern_h <= 0:
+            return 0.0
+
+        target_ratio = target_w / target_h if target_h else 0.0
+        pattern_ratio = pattern_w / pattern_h if pattern_h else 0.0
+
+        width_score = cls._clamp(1.0 - (abs(target_w - pattern_w) / max(max(target_w, pattern_w), 1.0)))
+        height_score = cls._clamp(1.0 - (abs(target_h - pattern_h) / max(max(target_h, pattern_h), 1.0)))
+        ratio_score = cls._clamp(1.0 - (abs(target_ratio - pattern_ratio) / max(max(target_ratio, pattern_ratio), 1.0)))
+        return cls._clamp((width_score + height_score + ratio_score) / 3.0)
+
+    @classmethod
+    def match_shape(cls, target_shape, pattern_shape):
+        if not target_shape or not pattern_shape:
+            return 0.0
+
+        shape_type_match = 1.0 if target_shape.get('shape_type') == pattern_shape.get('shape_type') else 0.0
+        auto_shape_match = 1.0
+        if target_shape.get('shape_type') == 1 and pattern_shape.get('shape_type') == 1:
+            auto_shape_match = 1.0 if target_shape.get('auto_shape_type') == pattern_shape.get('auto_shape_type') else 0.0
+
+        return cls._clamp((shape_type_match + auto_shape_match) / 2.0)
+
+    @classmethod
+    def _iter_examples(cls, profile, category):
+        entries = profile.get(category, []) or []
+        for entry in entries:
+            if isinstance(entry, dict) and 'examples' in entry and isinstance(entry.get('examples'), list):
+                for example in entry['examples']:
+                    yield entry, example
+            else:
+                yield entry, entry
+
+    @classmethod
+    def _extract_text_descriptor(cls, entry, example):
+        if isinstance(example, dict):
+            text = example.get('text') or example.get('normalized_text') or example.get('value')
+            return text
+        if isinstance(entry, dict):
+            return entry.get('text') or entry.get('normalized_text') or entry.get('value')
+        return example
+
+    @classmethod
+    def _extract_image_descriptor(cls, entry, example):
+        if isinstance(example, dict):
+            return example
+        if isinstance(entry, dict):
+            return entry
+        return {'pHash': example}
+
+    @classmethod
+    def _extract_shape_descriptor(cls, entry, example):
+        if isinstance(example, dict):
+            return example
+        if isinstance(entry, dict):
+            return entry
+        return {}
+
+    @classmethod
+    def _score_candidate(cls, shape_meta, category, entry, example, threshold):
+        reasons = []
+        score_parts = []
+
+        text_descriptor = None
+        if isinstance(example, dict):
+            text_descriptor = example.get('text') or example.get('normalized_text') or example.get('value')
+        if not text_descriptor and isinstance(entry, dict):
+            text_descriptor = entry.get('text') or entry.get('normalized_text') or entry.get('value')
+        if text_descriptor and shape_meta.get('has_text') and shape_meta.get('text'):
+            text_score = cls.match_text(shape_meta.get('text', ''), text_descriptor)
+            if text_score > 0.0:
+                score_parts.append((text_score, cls.TEXT_WEIGHT, 'text'))
+                reasons.append('text')
+
+        image_descriptor = None
+        if isinstance(example, dict):
+            image_descriptor = example.get('image_features') or example.get('image')
+        if not image_descriptor and isinstance(entry, dict):
+            image_descriptor = entry.get('image_features') or entry.get('image')
+        if image_descriptor and shape_meta.get('is_image'):
+            image_score = cls.match_image(shape_meta.get('image_features') or shape_meta, image_descriptor)
+            if image_score > 0.0:
+                score_parts.append((image_score, cls.IMAGE_WEIGHT, 'image'))
+                reasons.append('image')
+
+        pattern_position = None
+        if isinstance(example, dict):
+            pattern_position = example.get('position') or entry.get('position')
+        elif isinstance(entry, dict):
+            pattern_position = entry.get('position')
+
+        if pattern_position:
+            position_score = cls.match_position(shape_meta.get('position', {}), pattern_position)
+            if position_score > 0.0:
+                score_parts.append((position_score, cls.POSITION_WEIGHT, 'position'))
+                reasons.append('position')
+
+        pattern_shape = None
+        if isinstance(example, dict):
+            pattern_shape = {
+                'shape_type': example.get('shape_type') or entry.get('shape_type'),
+                'auto_shape_type': example.get('auto_shape_type') or entry.get('auto_shape_type'),
+                'width': example.get('width') or entry.get('width'),
+                'height': example.get('height') or entry.get('height'),
+            }
+        elif isinstance(entry, dict):
+            pattern_shape = {
+                'shape_type': entry.get('shape_type'),
+                'auto_shape_type': entry.get('auto_shape_type'),
+                'width': entry.get('width'),
+                'height': entry.get('height'),
+            }
+        if pattern_shape and (
+            pattern_shape.get('shape_type') is not None or pattern_shape.get('width') is not None or pattern_shape.get('height') is not None
+        ):
+            shape_score = cls.match_shape(shape_meta, pattern_shape)
+            if shape_score > 0.0:
+                score_parts.append((shape_score, cls.SHAPE_WEIGHT, 'shape'))
+                reasons.append('shape')
+
+        pattern_size = None
+        if isinstance(example, dict):
+            pattern_size = {
+                'width': example.get('width') or entry.get('width'),
+                'height': example.get('height') or entry.get('height'),
+            }
+        elif isinstance(entry, dict):
+            pattern_size = {
+                'width': entry.get('width'),
+                'height': entry.get('height'),
+            }
+        if pattern_size and pattern_size.get('width') is not None and pattern_size.get('height') is not None:
+            size_score = cls.match_size(shape_meta, pattern_size)
+            if size_score > 0.0:
+                score_parts.append((size_score, cls.SIZE_WEIGHT, 'size'))
+                reasons.append('size')
+
+        if not score_parts:
+            return None
+
+        confidence = 0.0
+        total_weight = 0.0
+        for value, weight, _ in score_parts:
+            confidence += value * weight
+            total_weight += weight
+
+        if total_weight > 0:
+            confidence = confidence / total_weight
+
+        if len(reasons) < 3:
+            confidence *= 0.5
+
+        if len(reasons) < 2:
+            matched = False
+            confidence = 0.0
+        elif 'text' in reasons or 'image' in reasons:
+            matched = confidence >= threshold and len(reasons) >= 3
+        elif 'position' in reasons and ('size' in reasons or 'shape' in reasons):
+            matched = confidence >= threshold and len(reasons) >= 3
+        else:
+            matched = False
+            confidence = 0.0
+
+        return {
+            'matched': matched,
+            'confidence': cls._clamp(confidence),
+            'reasons': list(dict.fromkeys(reasons)),
+            'match_type': category.replace('_patterns', ''),
+            'pattern': entry,
+        }
+
+    @classmethod
+    def matches_profile_item(cls, shape_meta, profile, threshold=None):
+        if threshold is None:
+            threshold = profile.get('match_threshold', cls.MATCH_THRESHOLD)
+
+        best_result = {
+            'matched': False,
+            'confidence': 0.0,
+            'reasons': [],
+            'match_type': None,
+            'pattern': None,
+        }
+
         for category in ['text_patterns', 'image_signatures', 'shape_patterns']:
-            for pattern in profile.get(category, []):
-                if isinstance(pattern, dict) and 'position' in pattern:
-                    if cls.match_position(shape_meta.get('position', {}), pattern['position']):
-                        return 'position', pattern.get('text') or pattern.get('hash') or "shape"
+            for entry, example in cls._iter_examples(profile, category):
+                result = cls._score_candidate(shape_meta, category, entry, example, threshold)
+                if not result:
+                    continue
+                if result['confidence'] > best_result['confidence']:
+                    best_result = result
 
-        # 4. Shape Match
-        for shape_pattern in profile.get('shape_patterns', []):
-            if isinstance(shape_pattern, dict):
-                # Map shape_meta keys to match expectations
-                t_shape = {
-                    'shape_type': shape_meta.get('shape_type'),
-                    'auto_shape_type': shape_meta.get('auto_shape_type'),
-                    'width': shape_meta.get('width'),
-                    'height': shape_meta.get('height'),
-                    'rel_width': shape_meta.get('position', {}).get('rel_width'),
-                    'rel_height': shape_meta.get('position', {}).get('rel_height'),
-                }
-                p_shape = {
-                    'shape_type': shape_pattern.get('shape_type'),
-                    'auto_shape_type': shape_pattern.get('auto_shape_type'),
-                    'width': shape_pattern.get('width'),
-                    'height': shape_pattern.get('height'),
-                    'rel_width': shape_pattern.get('position', {}).get('rel_width'),
-                    'rel_height': shape_pattern.get('position', {}).get('rel_height'),
-                }
-                if cls.match_shape(t_shape, p_shape):
-                    return 'shape', f"Type {shape_pattern.get('shape_type')}"
+        if best_result['match_type'] is None:
+            return {
+                'matched': False,
+                'confidence': 0.0,
+                'reasons': [],
+                'match_type': None,
+                'pattern': None,
+            }
 
-        return None
+        return best_result
